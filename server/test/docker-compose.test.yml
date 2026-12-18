@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: tutors
+      POSTGRES_USER: tutors
+      POSTGRES_PASSWORD: tutors
+    ports:
+      - "5433:5432"
+  redis:
+    image: redis:7
+    ports:
+      - "6380:6379"

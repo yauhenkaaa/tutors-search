@@ -1,0 +1,3374 @@
+openapi: "3.0.3"
+info:
+  title: Платформа поиска репетиторов
+  version: "1.0.0"
+  description: |-
+    REST-контракт API для Express. Запросы и ответы сверяются со схемой (express-openapi-validator).
+
+    Access token — JWT в теле ответа (поле access_token, TTL 15 минут) и в заголовке Authorization.
+    Refresh token передаётся только cookie с именем refresh_token, атрибуты httpOnly и SameSite=Strict, TTL 7 дней.
+    Эта cookie устанавливается на POST /auth/login и POST /auth/refresh, обязательна на POST /auth/refresh и POST /auth/logout и сбрасывается на POST /auth/logout.
+    Регистрация тоже открывает сессию и выставляет ту же cookie. Access token в cookie не помещается.
+
+    Ошибки 400, 401, 403, 404, 409, 422 и 429 возвращают объект Error (code, message, details).
+    400 — запрос не совпал со схемой, в том числе лишнее поле. 422 — схема выполнена, но нарушено правило предметной области.
+
+    Тела профилей — белые списки (additionalProperties false). role, статус модерации и рейтинг в них передать нельзя.
+    price_per_hour и reference_price_per_hour — ориентир стоимости часа, заданный преподавателем. Платформа не проводит списание.
+    Поиск использует курсор: cursor и limit (по умолчанию 20, максимум 50), ответ содержит items и next_cursor.
+
+    x-roles перечисляет, кому разрешена операция. GUEST — вызов без access token.
+    x-fr — идентификаторы функциональных требований SRS. Пустой список значит, что отдельного FR у операции нет.
+    Числовые query и path заданы как integer; валидатор приводит десятичную строку URL к числу.
+servers:
+  - url: /api/v1
+    description: Базовый путь API
+tags:
+  - name: Auth
+    description: Регистрация и сессия.
+  - name: Catalog
+    description: Публичный каталог, карточка, слоты и отзывы.
+  - name: Dictionaries
+    description: Публичные справочники каталога.
+  - name: Tutor
+    description: Анкета, слоты, документы и заявки преподавателя.
+  - name: Student
+    description: Профиль ученика, бронирование и отзывы.
+  - name: Chat
+    description: Переписка по заявке. Источник истины — PostgreSQL, живая доставка — Socket.io.
+  - name: Admin
+    description: Модерация, блокировки, справочники и арбитраж.
+  - name: Owner
+    description: Состав администраторов, окно отмены, операционная аналитика и аудит.
+security:
+  - bearerAuth: []
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Регистрация ученика или преподавателя
+      description: |-
+        Создаёт учётную запись с ролью STUDENT или TUTOR и открывает сессию.
+        Роли ADMIN и OWNER этим методом не назначаются, статус учётной записи клиент не передаёт.
+        Access token возвращается в JSON. Одновременно устанавливается cookie refresh_token с атрибутами httpOnly и SameSite=Strict.
+      operationId: register
+      x-roles: [GUEST]
+      x-fr: []
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Учётная запись создана, сессия открыта.
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SetRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Вход
+      description: |-
+        Проверяет email и пароль. Access token возвращается в JSON.
+        Cookie refresh_token устанавливается с атрибутами httpOnly и SameSite=Strict.
+        Неверный email или пароль даёт 401 с общим текстом, без указания, какое поле неверно.
+        Заблокированная учётная запись даёт 403. После пяти неудачных попыток — 429.
+      operationId: login
+      x-roles: [GUEST]
+      x-fr: []
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Сессия открыта. Access token в теле, refresh token в cookie.
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SetRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Обновление access token
+      description: |-
+        Авторизация этой операции — cookie refresh_token (httpOnly, SameSite=Strict), а не заголовок Authorization.
+        Access token может быть уже просрочен. В ответе новый access token в JSON и новая cookie refresh_token (ротация).
+        Прежний refresh token после успеха недействителен. Заблокированный пользователь получает 403, cookie сбрасывается.
+      operationId: refreshSession
+      x-roles: [STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: []
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/RefreshTokenCookie"
+      responses:
+        "200":
+          description: Выдан новый access token, cookie refresh_token обновлена.
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SetRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Пользователь заблокирован. Cookie refresh_token сбрасывается.
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/ClearRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Выход
+      description: |-
+        Завершает сессию. Cookie refresh_token (httpOnly, SameSite=Strict) сбрасывается.
+        Если передан access token, его идентификатор отзывается до истечения срока.
+      operationId: logout
+      x-roles: [STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: []
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RefreshTokenCookie"
+      responses:
+        "204":
+          description: Сессия завершена, cookie refresh_token сброшена.
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/ClearRefreshCookie"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Текущий пользователь
+      description: |-
+        Возвращает учётную запись вызывающего. Пароль не входит в ответ.
+        У ученика заполнен student_profile, у преподавателя — tutor_profile, у остальных оба поля null.
+      operationId: getCurrentUser
+      x-roles: [STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: []
+      responses:
+        "200":
+          description: Текущая учётная запись.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    delete:
+      tags: [Auth]
+      summary: Удаление профиля
+      description: |-
+        Удаляет учётную запись вызывающего вместе с анкетой, заявками, чатами и отзывами.
+        Строки журнала аудита сохраняются, ссылка на пользователя в них обнуляется.
+        Сессия завершается, cookie refresh_token сбрасывается.
+      operationId: deleteCurrentUser
+      x-roles: [STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: []
+      responses:
+        "204":
+          description: Профиль удалён, cookie refresh_token сброшена.
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/ClearRefreshCookie"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /auth/avatar:
+    post:
+      tags: [Auth]
+      summary: Загрузка аватара
+      description: |-
+        Принимает один файл JPEG или PNG размером не больше 5 МБ.
+        Иной тип или больший размер — 422. Ссылка сохраняется в профиле пользователя.
+        Если у преподавателя уже есть анкета, та же ссылка становится фото анкеты.
+      operationId: uploadAvatar
+      x-roles: [STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/AvatarUploadRequest"
+            encoding:
+              file:
+                contentType: "image/jpeg, image/png"
+      responses:
+        "200":
+          description: Аватар сохранён, возвращена текущая учётная запись.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+  /tutors/search:
+    get:
+      tags: [Catalog]
+      summary: Поиск анкет
+      description: |-
+        Возвращает только анкеты со status APPROVED и is_active true.
+        Ценовой фильтр сравнивает ориентир price_per_hour.
+        Курсор кодирует позицию сортировки и id. Его нужно повторять с теми же фильтрами и sort_by.
+        При равенстве ключа порядок устойчив по id, строки между страницами не дублируются.
+        Если next_cursor равен null, страница последняя. Не больше 60 запросов в минуту с одного IP.
+      operationId: searchTutors
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-101, FR-102, FR-106]
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/SubjectIdQuery"
+        - $ref: "#/components/parameters/MinPrice"
+        - $ref: "#/components/parameters/MaxPrice"
+        - $ref: "#/components/parameters/MinExperience"
+        - $ref: "#/components/parameters/SearchFormat"
+        - $ref: "#/components/parameters/CityIdQuery"
+        - $ref: "#/components/parameters/SortBy"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Страница каталога.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TutorSearchResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /tutors/{id}:
+    parameters:
+      - $ref: "#/components/parameters/TutorId"
+    get:
+      tags: [Catalog]
+      summary: Карточка преподавателя
+      description: |-
+        Публичная анкета. Доступна только при status APPROVED и is_active true, иначе 404.
+        В ответе есть предметы, форматы, ориентир цены, стаж, признак проверенных документов, рейтинг и отзывы.
+        Телефон, email и файлы документов не отдаются.
+      operationId: getTutor
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-104]
+      security: []
+      responses:
+        "200":
+          description: Публичная карточка.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TutorPublic"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /tutors/{id}/slots:
+    parameters:
+      - $ref: "#/components/parameters/TutorId"
+    get:
+      tags: [Catalog]
+      summary: Слоты преподавателя
+      description: |-
+        Слоты публичной анкеты в интервале from..to. По умолчанию от текущего момента и на 30 суток вперёд.
+        Интервал слота полуоткрытый, длительность 60 минут. Идентификатор ученика не передаётся.
+        Если преподаватель не опубликован, ответ 404. Если to раньше from, ответ 422.
+      operationId: listTutorSlots
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-104]
+      security: []
+      parameters:
+        - name: from
+          in: query
+          required: false
+          description: Начало окна, включительно. По умолчанию текущий момент.
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          description: Конец окна, исключительно. По умолчанию 30 суток после from.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        "200":
+          description: Слоты в окне.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SlotList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+  /tutors/{id}/reviews:
+    parameters:
+      - $ref: "#/components/parameters/TutorId"
+    get:
+      tags: [Catalog]
+      summary: Отзывы преподавателя
+      description: |-
+        Неудалённые отзывы и официальный ответ преподавателя, если он есть.
+        Страница строится курсором. Мягко удалённые отзывы не входят в выдачу.
+      operationId: listTutorReviews
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-104]
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Страница отзывов.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      tags: [Student]
+      summary: Публикация отзыва
+      description: |-
+        Создаёт один отзыв текущего ученика этому преподавателю.
+        Автор берётся из access token. Нужна хотя бы одна заявка со статусом COMPLETED между этой парой.
+        Если такого занятия нет, ответ 403, а поле message равно точно:
+        Оставить отзыв можно только после проведенного занятия
+        Повторный отзыв той же пары — 409. Неопубликованный преподаватель — 404.
+      operationId: createTutorReview
+      x-roles: [STUDENT]
+      x-fr: [FR-302]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewCreateRequest"
+      responses:
+        "201":
+          description: Отзыв опубликован.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewPublic"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |-
+            Нет права либо нет занятия со статусом COMPLETED.
+            Во втором случае поле message равно точно строке ниже, без кавычек и без точки в конце.
+            Оставить отзыв можно только после проведенного занятия
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: REVIEW_NOT_ALLOWED
+                message: "Оставить отзыв можно только после проведенного занятия"
+                details: []
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /content/pages/{slug}:
+    parameters:
+      - $ref: "#/components/parameters/ContentSlug"
+    get:
+      tags: [Catalog]
+      summary: Справочная страница
+      description: |-
+        Публичный текст страницы по слагу. Ожидаемые слаги: about, faq, rules, contacts.
+        Неизвестный слаг — 404. Ответ допустимо кэшировать до 24 часов.
+      operationId: getContentPage
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-105]
+      security: []
+      responses:
+        "200":
+          description: Текст страницы.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContentPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /dictionaries/subjects:
+    get:
+      tags: [Dictionaries]
+      summary: Список предметов
+      description: Справочник предметов для фильтра каталога и анкеты, по имени.
+      operationId: listSubjects
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-101]
+      security: []
+      responses:
+        "200":
+          description: Все предметы.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Subject"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /dictionaries/cities:
+    get:
+      tags: [Dictionaries]
+      summary: Список городов
+      description: Справочник городов для фильтра каталога и анкеты, по имени.
+      operationId: listCities
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-101]
+      security: []
+      responses:
+        "200":
+          description: Все города.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/City"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /dictionaries/metro-stations:
+    get:
+      tags: [Dictionaries]
+      summary: Список станций метро
+      description: |-
+        Станции метро. Необязательный city_id сужает список городом.
+        Неизвестный city_id даёт пустой массив.
+      operationId: listMetroStations
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-101]
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CityIdQuery"
+      responses:
+        "200":
+          description: Станции метро.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MetroStation"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /dictionaries/categories:
+    get:
+      tags: [Dictionaries]
+      summary: Список категорий подготовки
+      description: Категории подготовки для анкеты и карточки, по имени.
+      operationId: listCategories
+      x-roles: [GUEST, STUDENT, TUTOR, ADMIN, OWNER]
+      x-fr: [FR-104]
+      security: []
+      responses:
+        "200":
+          description: Все категории.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Category"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /tutor/profile:
+    put:
+      tags: [Tutor]
+      summary: Сохранение анкеты преподавателя
+      description: |-
+        Создаёт или полностью заменяет анкету текущего преподавателя.
+        Тело — белый список. Лишние поля, включая role, status, rating, rating_avg, documents_verified, is_active и rejection_reason, дают 400.
+        Смена full_name или subject_ids переводит анкету в ON_MODERATION и скрывает её из поиска.
+        Первое сохранение тоже ставит ON_MODERATION. Неизвестный city_id или id справочника — 422.
+      operationId: updateTutorProfile
+      x-roles: [TUTOR]
+      x-fr: [FR-201]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TutorProfileUpdate"
+      responses:
+        "200":
+          description: Анкета сохранена. Статус модерации только в ответе.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+  /tutor/slots:
+    post:
+      tags: [Tutor]
+      summary: Создание слота
+      description: |-
+        Добавляет свободный слот текущего преподавателя. Конец сервер ставит ровно через 60 минут.
+        Клиент не передаёт end_time и status. Интервал полуоткрытый, соседние часы допустимы.
+        Пересечение с другим слотом этого преподавателя — 409. start_time в прошлом — 422.
+        Если анкета ещё не сохранена — 409.
+      operationId: createTutorSlot
+      x-roles: [TUTOR]
+      x-fr: [FR-202]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SlotCreateRequest"
+      responses:
+        "201":
+          description: Слот создан в статусе free.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Slot"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+  /tutor/slots/{id}:
+    parameters:
+      - $ref: "#/components/parameters/SlotId"
+    delete:
+      tags: [Tutor]
+      summary: Удаление слота
+      description: Удаляет свой слот в статусе free. Чужой слот — 403. Занятый или заблокированный слот — 409.
+      operationId: deleteTutorSlot
+      x-roles: [TUTOR]
+      x-fr: [FR-202]
+      responses:
+        "204":
+          description: Слот удалён.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /tutor/documents:
+    post:
+      tags: [Tutor]
+      summary: Загрузка документа
+      description: |-
+        Принимает один файл PDF, JPEG или PNG размером не больше 10 МБ (10485760 байт).
+        Иной тип или больший размер — 422. Метаданные сохраняются со статусом PENDING_VERIFICATION.
+        Загрузка и удаление документа меняют ключевое поле анкеты и переводят её в ON_MODERATION.
+        Если анкета ещё не сохранена — 409.
+      operationId: uploadTutorDocument
+      x-roles: [TUTOR]
+      x-fr: [FR-203]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/DocumentUploadRequest"
+            encoding:
+              file:
+                contentType: "application/pdf, image/jpeg, image/png"
+      responses:
+        "201":
+          description: Документ принят и ожидает проверки.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TutorDocument"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /tutor/documents/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    delete:
+      tags: [Tutor]
+      summary: Удаление документа
+      description: Удаляет свой документ и переводит анкету в ON_MODERATION. Чужой документ — 403.
+      operationId: deleteTutorDocument
+      x-roles: [TUTOR]
+      x-fr: [FR-203]
+      responses:
+        "204":
+          description: Документ удалён.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /tutor/bookings:
+    get:
+      tags: [Tutor]
+      summary: Заявки преподавателя
+      description: Заявки на слоты текущего преподавателя. Чужие заявки в выборку не попадают.
+      operationId: listTutorBookings
+      x-roles: [TUTOR]
+      x-fr: [FR-204]
+      parameters:
+        - $ref: "#/components/parameters/BookingStatusQuery"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Страница заявок преподавателя.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /tutor/bookings/{id}:
+    parameters:
+      - $ref: "#/components/parameters/BookingId"
+    patch:
+      tags: [Tutor]
+      summary: Решение по заявке
+      description: |-
+        confirm переводит PENDING в CONFIRMED.
+        reject переводит PENDING в REJECTED, требует rejection_reason и возвращает слот в free.
+        complete переводит CONFIRMED в COMPLETED только когда текущее время не раньше start_time.
+        Иной переход — 409. Чужая заявка — 403. Клиент не присылает произвольный status.
+      operationId: updateTutorBooking
+      x-roles: [TUTOR]
+      x-fr: [FR-204]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BookingUpdateRequest"
+      responses:
+        "200":
+          description: Статус заявки обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /reviews/{id}/reply:
+    parameters:
+      - $ref: "#/components/parameters/ReviewId"
+    post:
+      tags: [Tutor]
+      summary: Ответ на отзыв
+      description: |-
+        Один официальный ответ преподавателя, которому принадлежит анкета отзыва.
+        Повторный ответ — 409. Чужой отзыв — 403. Удалённый или неизвестный отзыв — 404.
+      operationId: replyToReview
+      x-roles: [TUTOR]
+      x-fr: [FR-205]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewReplyRequest"
+      responses:
+        "201":
+          description: Ответ опубликован.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewReply"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /student/profile:
+    patch:
+      tags: [Student]
+      summary: Обновление профиля ученика
+      description: |-
+        Меняет только переданные поля белого списка: full_name, phone, goals, study_level.
+        role, status, rating и rating_avg передать нельзя (additionalProperties false, ответ 400).
+        Пустое тело — 400.
+      operationId: updateStudentProfile
+      x-roles: [STUDENT]
+      x-fr: [FR-303]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StudentProfileUpdate"
+      responses:
+        "200":
+          description: Профиль обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /bookings:
+    post:
+      tags: [Student]
+      summary: Бронирование слота
+      description: |-
+        В одной транзакции создаёт заявку PENDING и переводит свободный слот в booked.
+        Ученик и предмет берутся из токена и тела, ориентир цены сервер копирует в reference_price_per_hour.
+        Клиент не передаёт цену, статус и идентификатор ученика. Вместе с заявкой создаётся чат.
+        Слот не free, гонка или второе бронирование того же слота — 409.
+        Предмет, которого нет у преподавателя, — 422. Непубличный преподаватель или неизвестный слот — 404.
+      operationId: createBooking
+      x-roles: [STUDENT]
+      x-fr: [FR-301]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BookingCreateRequest"
+      responses:
+        "201":
+          description: Заявка создана, слот занят.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /student/bookings:
+    get:
+      tags: [Student]
+      summary: Заявки ученика
+      description: Заявки текущего ученика. Чужие заявки не возвращаются.
+      operationId: listStudentBookings
+      x-roles: [STUDENT]
+      x-fr: [FR-304]
+      parameters:
+        - $ref: "#/components/parameters/BookingStatusQuery"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Страница заявок ученика.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /bookings/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/BookingId"
+    post:
+      tags: [Student]
+      summary: Отмена заявки
+      description: |-
+        Отменяет свою заявку в статусе PENDING или CONFIRMED и возвращает слот в free.
+        Успеть нужно строго раньше чем за cancel_before_hours этой заявки до start_time, иначе 422.
+        Санкций нет. Чужая заявка — 403. Статус, из которого отмена не предусмотрена, — 409.
+      operationId: cancelBooking
+      x-roles: [STUDENT]
+      x-fr: [FR-304]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CancelBookingRequest"
+      responses:
+        "200":
+          description: Заявка отменена, слот снова free.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+  /reviews/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ReviewId"
+    patch:
+      tags: [Student]
+      summary: Исправление своего отзыва
+      description: |-
+        Меняет оценку и текст своего отзыва, пока преподаватель не ответил.
+        После ответа — 409. Чужой отзыв — 403. Удалённый или неизвестный — 404.
+      operationId: updateReview
+      x-roles: [STUDENT]
+      x-fr: [FR-302]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewUpdateRequest"
+      responses:
+        "200":
+          description: Отзыв обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewPublic"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /chats:
+    get:
+      tags: [Chat]
+      summary: Список чатов
+      description: |-
+        Чаты заявок текущего пользователя. Отдельного создания чата нет: он появляется вместе с заявкой.
+        Источник истины — PostgreSQL. Socket.io только доставляет уже сохранённые сообщения.
+      operationId: listChats
+      x-roles: [STUDENT, TUTOR]
+      x-fr: [FR-207, FR-305]
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Страница чатов.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /chats/{id}/messages:
+    parameters:
+      - $ref: "#/components/parameters/ChatId"
+    get:
+      tags: [Chat]
+      summary: История сообщений
+      description: |-
+        Сообщения чата из PostgreSQL, это источник истины. Чужой чат — 403.
+        Сначала отдаются самые новые. Внутри страницы порядок от старых к новым.
+        next_cursor запрашивает более ранние сообщения и равен null, когда они закончились.
+        Живые сообщения дополнительно приходят через Socket.io, но история читается здесь.
+      operationId: listChatMessages
+      x-roles: [STUDENT, TUTOR]
+      x-fr: [FR-207, FR-305]
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Страница сообщений.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatMessageListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      tags: [Chat]
+      summary: Отправка сообщения
+      description: |-
+        Сначала записывает текст в chat_messages PostgreSQL, затем рассылает его участникам через Socket.io в комнату chat:{id}.
+        Отправитель берётся из access token. Чужой чат — 403.
+        Для заявок REJECTED и CANCELLED чат закрыт — 409.
+      operationId: createChatMessage
+      x-roles: [STUDENT, TUTOR]
+      x-fr: [FR-207, FR-305]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendMessageRequest"
+      responses:
+        "201":
+          description: Сообщение сохранено и отдано в рассылку.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatMessage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /admin/tutors:
+    get:
+      tags: [Admin]
+      summary: Очередь анкет
+      description: Анкеты для модерации. Параметр status сужает выборку. В элемент входят документы и контакты.
+      operationId: listAdminTutors
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-402]
+      parameters:
+        - $ref: "#/components/parameters/TutorStatusQuery"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Страница анкет.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TutorAdminListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /admin/tutors/{id}:
+    parameters:
+      - $ref: "#/components/parameters/TutorId"
+    patch:
+      tags: [Admin]
+      summary: Решение по анкете
+      description: |-
+        Ставит анкете APPROVED или REJECTED. При REJECTED нужна rejection_reason.
+        Рейтинг, роль и ориентир цены этим телом не меняются.
+        Просмотр и решение по персональным данным пишутся в журнал аудита.
+      operationId: moderateTutor
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-402]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TutorModerationRequest"
+      responses:
+        "200":
+          description: Статус анкеты обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TutorAdminItem"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /admin/documents/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    patch:
+      tags: [Admin]
+      summary: Решение по документу
+      description: |-
+        Ставит документу VERIFIED или REJECTED. При REJECTED нужна rejection_reason.
+        documents_verified анкеты становится true, только если все её документы в статусе VERIFIED.
+      operationId: moderateDocument
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-402]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DocumentModerationRequest"
+      responses:
+        "200":
+          description: Статус документа обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TutorDocument"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /admin/reviews/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ReviewId"
+    delete:
+      tags: [Admin]
+      summary: Мягкое удаление отзыва
+      description: |-
+        Помечает отзыв удалённым (is_deleted) и пересчитывает rating_avg преподавателя.
+        Строка отзыва не уничтожается. Повтор для уже удалённого отзыва — 404.
+      operationId: softDeleteReview
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-403]
+      responses:
+        "200":
+          description: Отзыв скрыт, рейтинг пересчитан.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminReview"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /admin/dictionaries/{kind}:
+    parameters:
+      - $ref: "#/components/parameters/DictionaryKind"
+    post:
+      tags: [Admin]
+      summary: Создание элемента справочника
+      description: |-
+        Добавляет элемент в subjects, cities, metro-stations или categories.
+        Для metro-stations поле city_id обязательно, иначе 422.
+        Для остальных видов city_id передавать нельзя, иначе 422.
+        Повторяющееся имя внутри справочника — 409. Кэш справочника сбрасывается.
+      operationId: createDictionaryItem
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-404]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DictionaryWrite"
+      responses:
+        "201":
+          description: Элемент создан.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DictionaryItem"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+  /admin/dictionaries/{kind}/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DictionaryKind"
+      - $ref: "#/components/parameters/DictionaryItemId"
+    put:
+      tags: [Admin]
+      summary: Изменение элемента справочника
+      description: |-
+        Заменяет имя элемента и для метро привязку к городу. Идентификатор в теле не передаётся.
+        Правила city_id те же, что при создании. Чужая пара kind и id — 404. Занятое имя — 409.
+      operationId: updateDictionaryItem
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-404]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DictionaryWrite"
+      responses:
+        "200":
+          description: Элемент обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DictionaryItem"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+    delete:
+      tags: [Admin]
+      summary: Удаление элемента справочника
+      description: Удаляет элемент, на который никто не ссылается. Если ссылка есть — 409.
+      operationId: deleteDictionaryItem
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-404]
+      responses:
+        "204":
+          description: Элемент удалён.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /admin/users/{id}/block:
+    parameters:
+      - $ref: "#/components/parameters/TargetUserId"
+    post:
+      tags: [Admin]
+      summary: Блокировка пользователя
+      description: |-
+        Ставит статус BLOCKED и отзывает действующие access token до истечения refresh.
+        ADMIN может блокировать только STUDENT и TUTOR. OWNER — всех, кроме OWNER и себя.
+        Блокировка OWNER и самого себя — 403. Повтор для уже заблокированного обновляет причину и даёт 200.
+      operationId: blockUser
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-401]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BlockUserRequest"
+      responses:
+        "200":
+          description: Пользователь заблокирован.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserModerationResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /admin/users/{id}/unblock:
+    parameters:
+      - $ref: "#/components/parameters/TargetUserId"
+    post:
+      tags: [Admin]
+      summary: Снятие блокировки
+      description: |-
+        Возвращает статус ACTIVE. Ограничения ролей те же, что у блокировки.
+        Если пользователь уже активен, ответ всё равно 200.
+      operationId: unblockUser
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-401]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UnblockUserRequest"
+      responses:
+        "200":
+          description: Пользователь активен.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserModerationResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /admin/cases/{bookingId}:
+    parameters:
+      - $ref: "#/components/parameters/BookingCaseId"
+    get:
+      tags: [Admin]
+      summary: Карточка спора по заявке
+      description: |-
+        Только чтение заявки, участников и сообщений чата для арбитража.
+        Изменений этим методом нет. Факт просмотра персональных данных пишется в журнал аудита.
+      operationId: getAdminCase
+      x-roles: [ADMIN, OWNER]
+      x-fr: [FR-405]
+      responses:
+        "200":
+          description: Материалы заявки и переписка.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminCase"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /owner/admins:
+    post:
+      tags: [Owner]
+      summary: Назначение администратора
+      description: |-
+        Создаёт новую учётную запись с ролью ADMIN. Роль в теле не передаётся и не выбирается.
+        Существующего ученика или преподавателя этот метод не повышает. Занятый email — 409.
+        Операция пишется в журнал аудита.
+      operationId: createAdmin
+      x-roles: [OWNER]
+      x-fr: [FR-502]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCreateRequest"
+      responses:
+        "201":
+          description: Администратор создан.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAccount"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /owner/admins/{id}:
+    parameters:
+      - $ref: "#/components/parameters/AdminAccountId"
+    patch:
+      tags: [Owner]
+      summary: Изменение администратора
+      description: |-
+        Меняет имя, телефон, статус или пароль учётной записи с ролью ADMIN.
+        Роль передать нельзя. Если статус становится BLOCKED, сессии отзываются.
+        Идентификатор не администратора — 404.
+      operationId: updateAdmin
+      x-roles: [OWNER]
+      x-fr: [FR-502]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminUpdateRequest"
+      responses:
+        "200":
+          description: Администратор обновлён.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAccount"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [Owner]
+      summary: Отзыв прав администратора
+      description: |-
+        Блокирует учётную запись ADMIN и отзывает её сессии. Повторный вызов тоже даёт 204.
+        Идентификатор не администратора — 404.
+      operationId: deleteAdmin
+      x-roles: [OWNER]
+      x-fr: [FR-502]
+      responses:
+        "204":
+          description: Доступ администратора отозван.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /owner/settings:
+    get:
+      tags: [Owner]
+      summary: Чтение правила отмены
+      description: Возвращает единственную настройку — за сколько часов до начала можно отменить заявку.
+      operationId: getOwnerSettings
+      x-roles: [OWNER]
+      x-fr: [FR-503]
+      responses:
+        "200":
+          description: Текущее окно отмены.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemSettings"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    put:
+      tags: [Owner]
+      summary: Сохранение правила отмены
+      description: |-
+        Заменяет cancel_before_hours. Других полей у настройки нет, лишнее поле даёт 400.
+        Новое значение применяется к заявкам, созданным после сохранения. Отмена по-прежнему без санкций.
+      operationId: updateOwnerSettings
+      x-roles: [OWNER]
+      x-fr: [FR-503]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SystemSettings"
+      responses:
+        "200":
+          description: Окно отмены сохранено.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemSettings"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /owner/analytics:
+    get:
+      tags: [Owner]
+      summary: Операционная аналитика
+      description: |-
+        Пользователи, регистрации, заявки по статусам, конверсия поиска в заявку, DAU и MAU за период.
+        Денежных показателей в ответе нет. Если to раньше from — 422.
+      operationId: getOwnerAnalytics
+      x-roles: [OWNER]
+      x-fr: [FR-504]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: Начало периода, включительно.
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          required: true
+          description: Конец периода, включительно.
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Сводка за период.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OwnerAnalytics"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+  /owner/audit-log:
+    get:
+      tags: [Owner]
+      summary: Журнал аудита
+      description: |-
+        Только чтение журнала. Изменение и удаление записей в контракте отсутствуют.
+        Пароли и секреты в записи не попадают. Порядок — от новых к старым, курсором.
+        Если заданы from и to и to раньше from — 422.
+      operationId: getOwnerAuditLog
+      x-roles: [OWNER]
+      x-fr: [FR-505]
+      parameters:
+        - name: actor_id
+          in: query
+          required: false
+          description: Фильтр по исполнителю.
+          schema:
+            $ref: "#/components/schemas/Id"
+        - name: action
+          in: query
+          required: false
+          description: Фильтр по коду действия.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: entity_type
+          in: query
+          required: false
+          description: Фильтр по типу сущности.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: from
+          in: query
+          required: false
+          description: Нижняя граница created_at, включительно.
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          description: Верхняя граница created_at, исключительно.
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Страница журнала.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditLogResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |-
+        Access token (JWT, TTL 15 минут) в заголовке Authorization. Клиент хранит его в памяти.
+        Refresh token в этот заголовок не ставится. Он живёт в cookie refresh_token с атрибутами httpOnly и SameSite=Strict (TTL 7 дней, Path=/api/v1).
+        Cookie выставляется на POST /auth/login и POST /auth/refresh и очищается на POST /auth/logout.
+        POST /auth/refresh и POST /auth/logout читают именно эту cookie. Access token возвращается только в JSON-теле.
+  parameters:
+    RefreshTokenCookie:
+      name: refresh_token
+      in: cookie
+      required: true
+      description: Cookie refresh_token с атрибутами httpOnly и SameSite=Strict.
+      schema:
+        type: string
+        minLength: 1
+    TutorId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор преподавателя (user id анкеты).
+      schema:
+        $ref: "#/components/schemas/Id"
+    SlotId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор слота.
+      schema:
+        $ref: "#/components/schemas/Id"
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор документа.
+      schema:
+        $ref: "#/components/schemas/Id"
+    BookingId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор заявки.
+      schema:
+        $ref: "#/components/schemas/Id"
+    ReviewId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор отзыва.
+      schema:
+        $ref: "#/components/schemas/Id"
+    ChatId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор чата.
+      schema:
+        $ref: "#/components/schemas/Id"
+    TargetUserId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор учётной записи, к которой применяется блокировка.
+      schema:
+        $ref: "#/components/schemas/Id"
+    AdminAccountId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор учётной записи администратора.
+      schema:
+        $ref: "#/components/schemas/Id"
+    DictionaryItemId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор элемента справочника.
+      schema:
+        $ref: "#/components/schemas/Id"
+    DictionaryKind:
+      name: kind
+      in: path
+      required: true
+      description: Какой справочник изменяется.
+      schema:
+        type: string
+        enum: [subjects, cities, metro-stations, categories]
+    ContentSlug:
+      name: slug
+      in: path
+      required: true
+      description: Слаг страницы, например about, faq, rules или contacts.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 100
+        pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    BookingCaseId:
+      name: bookingId
+      in: path
+      required: true
+      description: Идентификатор заявки, по которой открывается арбитраж.
+      schema:
+        $ref: "#/components/schemas/Id"
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Размер страницы курсора. По умолчанию 20, максимум 50.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Непрозрачный курсор предыдущей страницы. Некорректное значение — 400.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 1024
+    SubjectIdQuery:
+      name: subject_id
+      in: query
+      required: false
+      description: Предмет из справочника.
+      schema:
+        $ref: "#/components/schemas/Id"
+    CityIdQuery:
+      name: city_id
+      in: query
+      required: false
+      description: Город из справочника.
+      schema:
+        $ref: "#/components/schemas/Id"
+    MinPrice:
+      name: min_price
+      in: query
+      required: false
+      description: Нижняя граница ориентира price_per_hour.
+      schema:
+        $ref: "#/components/schemas/OrientationPrice"
+    MaxPrice:
+      name: max_price
+      in: query
+      required: false
+      description: Верхняя граница ориентира price_per_hour.
+      schema:
+        $ref: "#/components/schemas/OrientationPrice"
+    MinExperience:
+      name: min_experience
+      in: query
+      required: false
+      description: Минимальный стаж в полных годах.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 80
+    SearchFormat:
+      name: format
+      in: query
+      required: false
+      description: |-
+        online — только онлайн.
+        offline — любой очный формат (at_tutor или at_student).
+        both — не фильтровать по формату.
+        at_tutor — очно у преподавателя.
+        at_student — очно у ученика.
+      schema:
+        type: string
+        enum: [online, offline, both, at_tutor, at_student]
+    SortBy:
+      name: sort_by
+      in: query
+      required: false
+      description: |-
+        Порядок выдачи. По умолчанию rating_desc.
+        rating_desc — по rating_avg, price_asc и price_desc — по ориентиру price_per_hour, experience_desc — по стажу.
+      schema:
+        type: string
+        enum: [rating_desc, price_asc, price_desc, experience_desc]
+        default: rating_desc
+    BookingStatusQuery:
+      name: status
+      in: query
+      required: false
+      description: Фильтр по статусу заявки.
+      schema:
+        $ref: "#/components/schemas/BookingStatus"
+    TutorStatusQuery:
+      name: status
+      in: query
+      required: false
+      description: Фильтр по статусу модерации анкеты.
+      schema:
+        $ref: "#/components/schemas/TutorModerationStatus"
+  headers:
+    SetRefreshCookie:
+      description: |-
+        Устанавливает cookie с именем refresh_token.
+        Атрибуты: httpOnly, SameSite=Strict, Path=/api/v1, Max-Age=604800.
+        Access token в Set-Cookie не записывается.
+      schema:
+        type: string
+    ClearRefreshCookie:
+      description: |-
+        Сбрасывает cookie с именем refresh_token (пустое значение, Max-Age=0).
+        Атрибуты: httpOnly, SameSite=Strict, Path=/api/v1.
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: Тело, параметр или тип содержимого не соответствует схеме. Лишнее поле тоже даёт 400.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: |-
+        Нет годной аутентификации. На защищённых методах access token отсутствует, просрочен, неверен или отозван.
+        На публичных методах 401 возникает, только если заголовок Authorization передан и токен недействителен.
+        Неверный пароль при входе и отсутствующая или просроченная cookie refresh_token — тоже 401.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: Роли нет в x-roles, объект принадлежит другому пользователю, либо действие запрещено правилом.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Ресурс не найден либо скрыт (анкета не APPROVED или не активна, отзыв уже скрыт).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: Конфликт состояния или уникальности. Слот занят или пересекается, повторный ответ, неверный переход статуса.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnprocessableEntity:
+      description: Схема запроса выполнена, но правило предметной области нарушено.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    TooManyRequests:
+      description: Превышен лимит частоты. Для поиска — 60 запросов в минуту с IP, для входа — 5 попыток.
+      headers:
+        Retry-After:
+          description: Через сколько секунд можно повторить запрос.
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message, details]
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Z][A-Z0-9_]*$"
+          description: Машиночитаемый код в UPPER_SNAKE, например VALIDATION_ERROR или REVIEW_NOT_ALLOWED.
+        message:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        details:
+          type: array
+          items:
+            $ref: "#/components/schemas/ErrorDetail"
+      example:
+        code: VALIDATION_ERROR
+        message: Запрос не прошёл проверку
+        details:
+          - field: full_name
+            code: required
+            message: Обязательное поле
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        field:
+          type: string
+          maxLength: 200
+          description: Путь поля тела или имя параметра, если ошибка относится к полю.
+        message:
+          type: string
+          minLength: 1
+          maxLength: 500
+        code:
+          type: string
+          maxLength: 64
+    Id:
+      type: integer
+      format: int32
+      minimum: 1
+      description: Целочисленный идентификатор.
+    Timestamp:
+      type: string
+      format: date-time
+    FullName:
+      type: string
+      minLength: 2
+      maxLength: 200
+    Email:
+      type: string
+      format: email
+      minLength: 3
+      maxLength: 254
+    Phone:
+      type: string
+      pattern: "^\\+[1-9][0-9]{9,14}$"
+      description: Телефон в формате E.164.
+    OrientationPrice:
+      type: number
+      minimum: 0
+      maximum: 99999999.99
+      description: Ориентировочная стоимость академического часа, заданная преподавателем для каталога. Не является суммой к оплате.
+    ReferencePrice:
+      type: number
+      minimum: 0
+      maximum: 99999999.99
+      description: Снимок ориентировочной стоимости часа на момент заявки. Не является суммой к оплате и не принимается от клиента при бронировании.
+    RatingScore:
+      type: integer
+      minimum: 1
+      maximum: 5
+      description: Оценка от 1 до 5.
+    RatingAvg:
+      type: number
+      format: float
+      minimum: 0
+      maximum: 5
+      nullable: true
+      description: Средняя оценка по неудалённым отзывам. Считает сервер, в запросах профиля поля нет.
+    ExperienceYears:
+      type: integer
+      minimum: 0
+      maximum: 80
+    LessonFormat:
+      type: string
+      enum: [online, at_tutor, at_student]
+      description: Формат, который преподаватель указывает в анкете.
+    BookingStatus:
+      type: string
+      enum: [PENDING, CONFIRMED, REJECTED, CANCELLED, COMPLETED]
+    TutorModerationStatus:
+      type: string
+      enum: [DRAFT, ON_MODERATION, APPROVED, REJECTED]
+    UserRole:
+      type: string
+      enum: [STUDENT, TUTOR, ADMIN, OWNER]
+    UserStatus:
+      type: string
+      enum: [ACTIVE, BLOCKED]
+    RegisterRole:
+      type: string
+      enum: [STUDENT, TUTOR]
+      description: При регистрации доступны только ученик и преподаватель.
+    Subject:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+    City:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        latitude:
+          type: number
+          nullable: true
+        longitude:
+          type: number
+          nullable: true
+    Category:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+    MetroStation:
+      type: object
+      additionalProperties: false
+      required: [id, name, city_id]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        city_id:
+          $ref: "#/components/schemas/Id"
+    DictionaryKind:
+      type: string
+      enum: [subjects, cities, metro-stations, categories]
+    DictionaryWrite:
+      type: object
+      additionalProperties: false
+      required: [name]
+      description: |-
+        Белый список элемента справочника. Идентификатор и вид справочника берутся из пути.
+        city_id допустим только для metro-stations и там обязателен на стороне сервера.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        city_id:
+          $ref: "#/components/schemas/Id"
+    DictionaryItem:
+      type: object
+      additionalProperties: false
+      required: [id, kind, name, city_id]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        kind:
+          $ref: "#/components/schemas/DictionaryKind"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        city_id:
+          type: integer
+          format: int32
+          minimum: 1
+          nullable: true
+          description: Заполнен у станций метро, у остальных видов null.
+    ContentPage:
+      type: object
+      additionalProperties: false
+      required: [slug, title, body, updated_at]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 100
+          pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 300
+        body:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: Текст страницы в Markdown.
+        updated_at:
+          $ref: "#/components/schemas/Timestamp"
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password, full_name, role]
+      description: Пароль и роль ограничены схемой. Статус учётной записи и роли ADMIN, OWNER передать нельзя.
+      properties:
+        email:
+          $ref: "#/components/schemas/Email"
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        role:
+          $ref: "#/components/schemas/RegisterRole"
+        phone:
+          $ref: "#/components/schemas/Phone"
+      example:
+        email: student@example.com
+        password: "correct-horse"
+        full_name: Иван Петров
+        role: STUDENT
+        phone: "+79991234567"
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          $ref: "#/components/schemas/Email"
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+    AuthResponse:
+      type: object
+      additionalProperties: false
+      required: [access_token, token_type, expires_in, user]
+      description: Refresh token в тело не входит. Он устанавливается cookie refresh_token.
+      properties:
+        access_token:
+          type: string
+          minLength: 1
+        token_type:
+          type: string
+          enum: [Bearer]
+        expires_in:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: Срок access token в секундах. Обычное значение — 900.
+          example: 900
+        user:
+          $ref: "#/components/schemas/Me"
+    StudentProfile:
+      type: object
+      additionalProperties: false
+      required: [goals, study_level]
+      properties:
+        goals:
+          type: string
+          nullable: true
+          maxLength: 2000
+        study_level:
+          type: string
+          nullable: true
+          maxLength: 200
+          description: Класс или курс.
+    StudentProfileUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: |-
+        Белый список частичного обновления. Нельзя передать role, status, rating, rating_avg, id и user_id.
+        Такие поля отклоняются как лишние.
+      properties:
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        phone:
+          type: string
+          nullable: true
+          pattern: "^\\+[1-9][0-9]{9,14}$"
+        goals:
+          type: string
+          nullable: true
+          maxLength: 2000
+        study_level:
+          type: string
+          nullable: true
+          maxLength: 200
+    TutorDocument:
+      type: object
+      additionalProperties: false
+      required: [id, original_filename, mime_type, size_bytes, status, rejection_reason, download_url, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        original_filename:
+          type: string
+          minLength: 1
+          maxLength: 255
+        mime_type:
+          type: string
+          enum: [application/pdf, image/jpeg, image/png]
+        size_bytes:
+          type: integer
+          minimum: 1
+          maximum: 10485760
+        status:
+          type: string
+          enum: [PENDING_VERIFICATION, VERIFIED, REJECTED]
+        rejection_reason:
+          type: string
+          nullable: true
+          maxLength: 2000
+        download_url:
+          type: string
+          format: uri
+          nullable: true
+          maxLength: 2000
+          description: Временная ссылка для владельца анкеты и модераторов. В публичном каталоге документов нет.
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+    AvatarUploadRequest:
+      type: object
+      additionalProperties: false
+      required: [file]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Один файл JPEG или PNG не больше 5 МБ.
+    DocumentUploadRequest:
+      type: object
+      additionalProperties: false
+      required: [file]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Один файл PDF, JPEG или PNG не больше 10 МБ.
+    TutorProfileUpdate:
+      type: object
+      additionalProperties: false
+      required:
+        - full_name
+        - phone
+        - bio
+        - price_per_hour
+        - experience_years
+        - city_id
+        - subject_ids
+        - formats
+        - metro_station_ids
+        - category_ids
+        - photo_url
+      description: |-
+        Полная замена анкеты и белый список полей.
+        Не принимаются и дают 400 как лишние: role, status, rating, rating_avg, documents_verified, is_active, rejection_reason, id, user_id.
+        Статус модерации сервер выставляет сам.
+      properties:
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        phone:
+          type: string
+          nullable: true
+          pattern: "^\\+[1-9][0-9]{9,14}$"
+        bio:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        price_per_hour:
+          $ref: "#/components/schemas/OrientationPrice"
+        experience_years:
+          $ref: "#/components/schemas/ExperienceYears"
+        city_id:
+          $ref: "#/components/schemas/Id"
+        subject_ids:
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Id"
+        formats:
+          type: array
+          minItems: 1
+          maxItems: 3
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/LessonFormat"
+        metro_station_ids:
+          type: array
+          maxItems: 10
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Id"
+        category_ids:
+          type: array
+          maxItems: 10
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Id"
+        photo_url:
+          type: string
+          format: uri
+          nullable: true
+          maxLength: 2000
+      example:
+        full_name: Иванова Мария Сергеевна
+        phone: "+79991234567"
+        bio: Готовлю к экзамену по математике, разбираю типовые варианты.
+        price_per_hour: 1800
+        experience_years: 6
+        city_id: 1
+        subject_ids: [3]
+        formats: [online, at_tutor]
+        metro_station_ids: [10]
+        category_ids: [2]
+        photo_url: null
+    TutorSelfProfile:
+      type: object
+      additionalProperties: false
+      required:
+        - bio
+        - price_per_hour
+        - experience_years
+        - city_id
+        - city
+        - subject_ids
+        - subjects
+        - formats
+        - metro_station_ids
+        - metro_stations
+        - category_ids
+        - categories
+        - photo_url
+        - status
+        - rejection_reason
+        - is_active
+        - documents_verified
+        - rating_avg
+        - reviews_count
+        - documents
+      properties:
+        bio:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        price_per_hour:
+          $ref: "#/components/schemas/OrientationPrice"
+        experience_years:
+          $ref: "#/components/schemas/ExperienceYears"
+        city_id:
+          $ref: "#/components/schemas/Id"
+        city:
+          $ref: "#/components/schemas/City"
+        subject_ids:
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Id"
+        subjects:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/Subject"
+        formats:
+          type: array
+          minItems: 1
+          maxItems: 3
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/LessonFormat"
+        metro_station_ids:
+          type: array
+          maxItems: 10
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Id"
+        metro_stations:
+          type: array
+          items:
+            $ref: "#/components/schemas/MetroStation"
+        category_ids:
+          type: array
+          maxItems: 10
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Id"
+        categories:
+          type: array
+          items:
+            $ref: "#/components/schemas/Category"
+        photo_url:
+          type: string
+          format: uri
+          nullable: true
+          maxLength: 2000
+        status:
+          $ref: "#/components/schemas/TutorModerationStatus"
+        rejection_reason:
+          type: string
+          nullable: true
+          maxLength: 2000
+        is_active:
+          type: boolean
+        documents_verified:
+          type: boolean
+        rating_avg:
+          $ref: "#/components/schemas/RatingAvg"
+        reviews_count:
+          type: integer
+          minimum: 0
+        documents:
+          type: array
+          items:
+            $ref: "#/components/schemas/TutorDocument"
+    Me:
+      type: object
+      additionalProperties: false
+      required: [id, email, role, status, full_name, phone, avatar_url, created_at, student_profile, tutor_profile]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        email:
+          $ref: "#/components/schemas/Email"
+        role:
+          $ref: "#/components/schemas/UserRole"
+        status:
+          $ref: "#/components/schemas/UserStatus"
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        phone:
+          type: string
+          nullable: true
+          pattern: "^\\+[1-9][0-9]{9,14}$"
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+          maxLength: 2000
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+        student_profile:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/StudentProfile"
+        tutor_profile:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/TutorSelfProfile"
+    TutorSearchItem:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - full_name
+        - photo_url
+        - price_per_hour
+        - experience_years
+        - rating_avg
+        - reviews_count
+        - city
+        - subjects
+        - formats
+        - documents_verified
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        photo_url:
+          type: string
+          format: uri
+          nullable: true
+          maxLength: 2000
+        price_per_hour:
+          $ref: "#/components/schemas/OrientationPrice"
+        experience_years:
+          $ref: "#/components/schemas/ExperienceYears"
+        rating_avg:
+          $ref: "#/components/schemas/RatingAvg"
+        reviews_count:
+          type: integer
+          minimum: 0
+        city:
+          $ref: "#/components/schemas/City"
+        subjects:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/Subject"
+        formats:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/LessonFormat"
+        documents_verified:
+          type: boolean
+    TutorSearchResponse:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TutorSearchItem"
+        next_cursor:
+          type: string
+          nullable: true
+          description: Курсор следующей страницы или null на последней.
+    ReviewReply:
+      type: object
+      additionalProperties: false
+      required: [id, review_id, author_id, text, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        review_id:
+          $ref: "#/components/schemas/Id"
+        author_id:
+          $ref: "#/components/schemas/Id"
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+    ReviewPublic:
+      type: object
+      additionalProperties: false
+      required: [id, tutor_id, author_id, author_name, rating, text, created_at, updated_at, reply]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        tutor_id:
+          $ref: "#/components/schemas/Id"
+        author_id:
+          $ref: "#/components/schemas/Id"
+        author_name:
+          $ref: "#/components/schemas/FullName"
+        rating:
+          $ref: "#/components/schemas/RatingScore"
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "#/components/schemas/Timestamp"
+        reply:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/ReviewReply"
+    ReviewListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReviewPublic"
+        next_cursor:
+          type: string
+          nullable: true
+    ReviewCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [rating, text]
+      description: Автор и преподаватель в тело не входят. Оценка — это рейтинг отзыва, не рейтинг анкеты.
+      properties:
+        rating:
+          $ref: "#/components/schemas/RatingScore"
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+    ReviewUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Белый список правки своего отзыва. Нельзя передать reply, author_id, tutor_id и is_deleted.
+      properties:
+        rating:
+          $ref: "#/components/schemas/RatingScore"
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+    ReviewReplyRequest:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+    AdminReview:
+      type: object
+      additionalProperties: false
+      required: [id, tutor_id, author_id, author_name, rating, text, created_at, updated_at, reply, is_deleted, deleted_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        tutor_id:
+          $ref: "#/components/schemas/Id"
+        author_id:
+          $ref: "#/components/schemas/Id"
+        author_name:
+          $ref: "#/components/schemas/FullName"
+        rating:
+          $ref: "#/components/schemas/RatingScore"
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "#/components/schemas/Timestamp"
+        reply:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/ReviewReply"
+        is_deleted:
+          type: boolean
+        deleted_at:
+          type: string
+          format: date-time
+          nullable: true
+    TutorPublic:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - full_name
+        - photo_url
+        - bio
+        - price_per_hour
+        - experience_years
+        - city
+        - metro_stations
+        - subjects
+        - categories
+        - formats
+        - documents_verified
+        - rating_avg
+        - reviews_count
+        - reviews
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        photo_url:
+          type: string
+          format: uri
+          nullable: true
+          maxLength: 2000
+        bio:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        price_per_hour:
+          $ref: "#/components/schemas/OrientationPrice"
+        experience_years:
+          $ref: "#/components/schemas/ExperienceYears"
+        city:
+          $ref: "#/components/schemas/City"
+        metro_stations:
+          type: array
+          items:
+            $ref: "#/components/schemas/MetroStation"
+        subjects:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/Subject"
+        categories:
+          type: array
+          items:
+            $ref: "#/components/schemas/Category"
+        formats:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/LessonFormat"
+        documents_verified:
+          type: boolean
+        rating_avg:
+          $ref: "#/components/schemas/RatingAvg"
+        reviews_count:
+          type: integer
+          minimum: 0
+        reviews:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReviewPublic"
+    Slot:
+      type: object
+      additionalProperties: false
+      required: [id, tutor_id, start_time, end_time, status]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        tutor_id:
+          $ref: "#/components/schemas/Id"
+        start_time:
+          $ref: "#/components/schemas/Timestamp"
+        end_time:
+          $ref: "#/components/schemas/Timestamp"
+        status:
+          type: string
+          enum: [free, booked, blocked]
+    SlotList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Slot"
+    SlotCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [start_time]
+      description: end_time и status не принимаются. Сервер создаёт свободный слот длительностью 60 минут.
+      properties:
+        start_time:
+          type: string
+          format: date-time
+          description: Начало слота в будущем. Конец равен этому моменту плюс 60 минут.
+    Booking:
+      type: object
+      additionalProperties: false
+      description: |-
+        Жизненный цикл: PENDING, затем CONFIRMED или REJECTED, из PENDING и CONFIRMED можно перейти в CANCELLED, из CONFIRMED после начала слота — в COMPLETED.
+        reference_price_per_hour — снимок ориентира, не сумма к оплате.
+      required:
+        - id
+        - student_id
+        - tutor_id
+        - student_name
+        - tutor_name
+        - slot_id
+        - subject_id
+        - subject_name
+        - status
+        - rejection_reason
+        - reference_price_per_hour
+        - cancel_before_hours
+        - start_time
+        - end_time
+        - chat_id
+        - created_at
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        student_id:
+          $ref: "#/components/schemas/Id"
+        tutor_id:
+          $ref: "#/components/schemas/Id"
+        student_name:
+          $ref: "#/components/schemas/FullName"
+        tutor_name:
+          $ref: "#/components/schemas/FullName"
+        slot_id:
+          $ref: "#/components/schemas/Id"
+        subject_id:
+          $ref: "#/components/schemas/Id"
+        subject_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        status:
+          $ref: "#/components/schemas/BookingStatus"
+        rejection_reason:
+          type: string
+          nullable: true
+          maxLength: 2000
+        reference_price_per_hour:
+          $ref: "#/components/schemas/ReferencePrice"
+        cancel_before_hours:
+          type: integer
+          minimum: 0
+          maximum: 720
+          description: Окно отмены, зафиксированное для этой заявки. Клиент его при создании не присылает.
+        start_time:
+          $ref: "#/components/schemas/Timestamp"
+        end_time:
+          $ref: "#/components/schemas/Timestamp"
+        chat_id:
+          $ref: "#/components/schemas/Id"
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+    BookingListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Booking"
+        next_cursor:
+          type: string
+          nullable: true
+    BookingCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [slot_id, subject_id]
+      description: Нельзя передать student_id, status, reference_price_per_hour и role.
+      properties:
+        slot_id:
+          $ref: "#/components/schemas/Id"
+        subject_id:
+          $ref: "#/components/schemas/Id"
+    BookingConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [confirm]
+    BookingRejectRequest:
+      type: object
+      additionalProperties: false
+      required: [action, rejection_reason]
+      properties:
+        action:
+          type: string
+          enum: [reject]
+        rejection_reason:
+          type: string
+          minLength: 1
+          maxLength: 2000
+    BookingCompleteRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [complete]
+    BookingUpdateRequest:
+      description: confirm и complete не принимают причину. reject требует rejection_reason.
+      oneOf:
+        - $ref: "#/components/schemas/BookingConfirmRequest"
+        - $ref: "#/components/schemas/BookingRejectRequest"
+        - $ref: "#/components/schemas/BookingCompleteRequest"
+    CancelBookingRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1000
+    Chat:
+      type: object
+      additionalProperties: false
+      required: [id, booking_id, booking_status, peer_id, peer_name, peer_role, last_message_text, last_message_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        booking_id:
+          $ref: "#/components/schemas/Id"
+        booking_status:
+          $ref: "#/components/schemas/BookingStatus"
+        peer_id:
+          $ref: "#/components/schemas/Id"
+        peer_name:
+          $ref: "#/components/schemas/FullName"
+        peer_role:
+          type: string
+          enum: [STUDENT, TUTOR]
+        last_message_text:
+          type: string
+          nullable: true
+          maxLength: 4000
+        last_message_at:
+          type: string
+          format: date-time
+          nullable: true
+    ChatListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Chat"
+        next_cursor:
+          type: string
+          nullable: true
+    ChatMessage:
+      type: object
+      additionalProperties: false
+      required: [id, chat_id, sender_id, text, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        chat_id:
+          $ref: "#/components/schemas/Id"
+        sender_id:
+          $ref: "#/components/schemas/Id"
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+    ChatMessageListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        next_cursor:
+          type: string
+          nullable: true
+          description: Курсор более старой страницы или null.
+    SendMessageRequest:
+      type: object
+      additionalProperties: false
+      required: [text]
+      description: sender_id передать нельзя. Отправителя определяет access token.
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+    TutorAdminItem:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - email
+        - phone
+        - full_name
+        - status
+        - rejection_reason
+        - is_active
+        - documents_verified
+        - bio
+        - price_per_hour
+        - experience_years
+        - city
+        - subjects
+        - formats
+        - metro_stations
+        - categories
+        - photo_url
+        - rating_avg
+        - reviews_count
+        - documents
+        - created_at
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        email:
+          $ref: "#/components/schemas/Email"
+        phone:
+          type: string
+          nullable: true
+          pattern: "^\\+[1-9][0-9]{9,14}$"
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        status:
+          $ref: "#/components/schemas/TutorModerationStatus"
+        rejection_reason:
+          type: string
+          nullable: true
+          maxLength: 2000
+        is_active:
+          type: boolean
+        documents_verified:
+          type: boolean
+        bio:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        price_per_hour:
+          $ref: "#/components/schemas/OrientationPrice"
+        experience_years:
+          $ref: "#/components/schemas/ExperienceYears"
+        city:
+          $ref: "#/components/schemas/City"
+        subjects:
+          type: array
+          items:
+            $ref: "#/components/schemas/Subject"
+        formats:
+          type: array
+          items:
+            $ref: "#/components/schemas/LessonFormat"
+        metro_stations:
+          type: array
+          items:
+            $ref: "#/components/schemas/MetroStation"
+        categories:
+          type: array
+          items:
+            $ref: "#/components/schemas/Category"
+        photo_url:
+          type: string
+          format: uri
+          nullable: true
+          maxLength: 2000
+        rating_avg:
+          $ref: "#/components/schemas/RatingAvg"
+        reviews_count:
+          type: integer
+          minimum: 0
+        documents:
+          type: array
+          items:
+            $ref: "#/components/schemas/TutorDocument"
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+    TutorAdminListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TutorAdminItem"
+        next_cursor:
+          type: string
+          nullable: true
+    TutorApproveRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [APPROVED]
+        is_active:
+          type: boolean
+    TutorRejectRequest:
+      type: object
+      additionalProperties: false
+      required: [status, rejection_reason]
+      properties:
+        status:
+          type: string
+          enum: [REJECTED]
+        rejection_reason:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        is_active:
+          type: boolean
+    TutorModerationRequest:
+      description: Одобрение не принимает причину. Отклонение требует rejection_reason. Рейтинг и роль отсутствуют.
+      oneOf:
+        - $ref: "#/components/schemas/TutorApproveRequest"
+        - $ref: "#/components/schemas/TutorRejectRequest"
+    DocumentApproveRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [VERIFIED]
+    DocumentRejectRequest:
+      type: object
+      additionalProperties: false
+      required: [status, rejection_reason]
+      properties:
+        status:
+          type: string
+          enum: [REJECTED]
+        rejection_reason:
+          type: string
+          minLength: 1
+          maxLength: 2000
+    DocumentModerationRequest:
+      description: VERIFIED без причины. REJECTED только вместе с rejection_reason.
+      oneOf:
+        - $ref: "#/components/schemas/DocumentApproveRequest"
+        - $ref: "#/components/schemas/DocumentRejectRequest"
+    BlockUserRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        blocked_until:
+          type: string
+          format: date-time
+          nullable: true
+          description: Момент окончания блокировки. null или отсутствие поля — блокировка без срока.
+    UnblockUserRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1000
+    UserModerationResult:
+      type: object
+      additionalProperties: false
+      required: [id, email, role, status, full_name, blocked_until]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        email:
+          $ref: "#/components/schemas/Email"
+        role:
+          $ref: "#/components/schemas/UserRole"
+        status:
+          $ref: "#/components/schemas/UserStatus"
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        blocked_until:
+          type: string
+          format: date-time
+          nullable: true
+    CaseParticipant:
+      type: object
+      additionalProperties: false
+      required: [id, email, phone, full_name, role, status]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        email:
+          $ref: "#/components/schemas/Email"
+        phone:
+          type: string
+          nullable: true
+          pattern: "^\\+[1-9][0-9]{9,14}$"
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        role:
+          type: string
+          enum: [STUDENT, TUTOR]
+        status:
+          $ref: "#/components/schemas/UserStatus"
+    AdminCase:
+      type: object
+      additionalProperties: false
+      required: [booking, student, tutor, messages]
+      description: Снимок для арбитража только на чтение.
+      properties:
+        booking:
+          $ref: "#/components/schemas/Booking"
+        student:
+          $ref: "#/components/schemas/CaseParticipant"
+        tutor:
+          $ref: "#/components/schemas/CaseParticipant"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+    AdminCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password, full_name]
+      description: Роль в тело не входит. Сервер создаёт учётную запись ADMIN.
+      properties:
+        email:
+          $ref: "#/components/schemas/Email"
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        phone:
+          $ref: "#/components/schemas/Phone"
+    AdminUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Белый список. role передать нельзя.
+      properties:
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        phone:
+          type: string
+          nullable: true
+          pattern: "^\\+[1-9][0-9]{9,14}$"
+        status:
+          $ref: "#/components/schemas/UserStatus"
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+    AdminAccount:
+      type: object
+      additionalProperties: false
+      required: [id, email, role, status, full_name, phone, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        email:
+          $ref: "#/components/schemas/Email"
+        role:
+          type: string
+          enum: [ADMIN]
+        status:
+          $ref: "#/components/schemas/UserStatus"
+        full_name:
+          $ref: "#/components/schemas/FullName"
+        phone:
+          type: string
+          nullable: true
+          pattern: "^\\+[1-9][0-9]{9,14}$"
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+    SystemSettings:
+      type: object
+      additionalProperties: false
+      required: [cancel_before_hours]
+      description: |-
+        Единственная настройка платформы. Отмена разрешена, если до start_time осталось строго больше cancel_before_hours.
+        Начальное значение в хранилище — 12. Санкций при своевременной отмене нет. Других полей нет.
+      properties:
+        cancel_before_hours:
+          type: integer
+          minimum: 0
+          maximum: 720
+    UsersByRole:
+      type: object
+      additionalProperties: false
+      required: [STUDENT, TUTOR, ADMIN, OWNER]
+      properties:
+        STUDENT:
+          type: integer
+          minimum: 0
+        TUTOR:
+          type: integer
+          minimum: 0
+        ADMIN:
+          type: integer
+          minimum: 0
+        OWNER:
+          type: integer
+          minimum: 0
+    BookingStatusCounts:
+      type: object
+      additionalProperties: false
+      required: [PENDING, CONFIRMED, REJECTED, CANCELLED, COMPLETED]
+      properties:
+        PENDING:
+          type: integer
+          minimum: 0
+        CONFIRMED:
+          type: integer
+          minimum: 0
+        REJECTED:
+          type: integer
+          minimum: 0
+        CANCELLED:
+          type: integer
+          minimum: 0
+        COMPLETED:
+          type: integer
+          minimum: 0
+    OwnerAnalytics:
+      type: object
+      additionalProperties: false
+      required:
+        - from
+        - to
+        - users_total
+        - users_by_role
+        - registrations
+        - bookings_by_status
+        - search_to_booking_conversion
+        - dau
+        - mau
+      description: Операционные показатели. Денежных полей в объекте нет.
+      properties:
+        from:
+          type: string
+          format: date
+        to:
+          type: string
+          format: date
+        users_total:
+          type: integer
+          minimum: 0
+        users_by_role:
+          $ref: "#/components/schemas/UsersByRole"
+        registrations:
+          type: integer
+          minimum: 0
+          description: Регистрации за период.
+        bookings_by_status:
+          $ref: "#/components/schemas/BookingStatusCounts"
+        search_to_booking_conversion:
+          type: number
+          minimum: 0
+          description: Отношение числа созданных заявок к поисковым просмотрам за период. 0, если просмотров не было.
+        dau:
+          type: integer
+          minimum: 0
+          description: Уникальные пользователи за сутки относительно to.
+        mau:
+          type: integer
+          minimum: 0
+          description: Уникальные пользователи за 30 суток относительно to.
+    AuditLogEntry:
+      type: object
+      additionalProperties: false
+      required: [id, created_at, actor_id, actor_role, action, entity_type, entity_id, ip, user_agent, success]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+        actor_id:
+          type: integer
+          format: int32
+          minimum: 1
+          nullable: true
+        actor_role:
+          type: string
+          nullable: true
+          enum: [STUDENT, TUTOR, ADMIN, OWNER]
+        action:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Код события, например LOGIN_SUCCESS, LOGIN_FAILURE, USER_BLOCKED, TUTOR_MODERATED, CASE_VIEWED.
+        entity_type:
+          type: string
+          nullable: true
+          maxLength: 100
+        entity_id:
+          type: integer
+          format: int32
+          minimum: 1
+          nullable: true
+        ip:
+          type: string
+          nullable: true
+          maxLength: 45
+        user_agent:
+          type: string
+          nullable: true
+          maxLength: 512
+        success:
+          type: boolean
+    AuditLogResponse:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditLogEntry"
+        next_cursor:
+          type: string
+          nullable: true
